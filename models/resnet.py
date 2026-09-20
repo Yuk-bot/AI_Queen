@@ -1,0 +1,1 @@
+#resnet- image classifier. we are using 32x32 cifar 10 so basically there will be 10 images of class and this resnet is going to predict the class of the image that is put as a query
