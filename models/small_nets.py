@@ -14,13 +14,23 @@ class SmallConvNet(nn.Module):
         self.fc1 = nn.Linear(128 * 4 * 4, 128)
         self.fc2 = nn.Linear(128, num_classes)
 
-    def forward(self, x):
+    # ---- feature extraction half (128-d) ----
+    def get_feats(self, x):
         x = self.pool(F.relu(self.conv1(x)))   # 32x32 -> 16x16
         x = self.pool(F.relu(self.conv2(x)))   # 16x16 -> 8x8
         x = self.pool(F.relu(self.conv3(x)))   # 8x8   -> 4x4
         x = torch.flatten(x, 1)
-        x = F.relu(self.fc1(x))
-        return self.fc2(x)
+        return F.relu(self.fc1(x))
+
+    # ---- classification head half ----
+    def feat_to_logits(self, feat):
+        return self.fc2(feat)
+
+    def feat_to_softmax(self, feat):
+        return F.softmax(self.fc2(feat), dim=1)
+
+    def forward(self, x):
+        return self.feat_to_logits(self.get_feats(x))
 
 
 def build_shadow_model(arch="resnet_small", num_classes=10):

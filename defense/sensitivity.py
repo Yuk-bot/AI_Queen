@@ -129,7 +129,26 @@ def compute_centers_and_plot(net, features, labels, device):
         centers[c] = center
         avg_dist[c] = torch.norm(class_feats - center, dim=1).mean()
 
-    torch.save({"centers": centers, "avg_dist": avg_dist}, CFG.CENTERS_CKPT)
+    # 512-d centers are needed by feature perturbation (Algorithm 4), which
+    # moves the feature toward another class center and reuses the linear head.
+    centers_feat = torch.zeros(CFG.NUM_CLASSES, CFG.MAP_IN_DIM)
+    avg_dist_feat = torch.zeros(CFG.NUM_CLASSES)
+    for c in range(CFG.NUM_CLASSES):
+        mask = all_labels == c
+        class_feats = features[mask]
+        center = class_feats.mean(dim=0)
+        centers_feat[c] = center
+        avg_dist_feat[c] = torch.norm(class_feats - center, dim=1).mean()
+
+    torch.save(
+        {
+            "centers": centers,
+            "avg_dist": avg_dist,
+            "centers_feat": centers_feat,
+            "avg_dist_feat": avg_dist_feat,
+        },
+        CFG.CENTERS_CKPT,
+    )
     print(f"=> Saved cluster centers + avg distances to {CFG.CENTERS_CKPT}")
     for c in range(CFG.NUM_CLASSES):
         print(f"   class {c}: center={centers[c].tolist()}, avg_dist={avg_dist[c]:.4f}")

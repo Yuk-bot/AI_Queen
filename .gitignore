@@ -1,5 +1,7 @@
 data/
 checkpoints/
+checkpoints_smoke/
+logs/
 __pycache__/
 *.pt
 *.pth

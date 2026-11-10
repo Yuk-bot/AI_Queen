@@ -88,6 +88,9 @@ class ResNet18(nn.Module):
 def build_model(arch="resnet18", num_classes=10):
     if arch == "resnet18":
         return ResNet18(num_classes=num_classes)
+    if arch == "small_cnn":
+        from models.small_nets import SmallConvNet
+        return SmallConvNet(num_classes=num_classes)
     raise ValueError(f"Unknown arch: {arch}")
 
 
