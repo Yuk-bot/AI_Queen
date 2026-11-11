@@ -117,6 +117,100 @@ def order_cluster(images, n, clusters, seed, iters=15):
     return order
 
 
+def order_greedy(z, preds, dbar, sqs, in_region, r, n, t, seed, margin=0.95):
+    """
+    White-box capacity maximiser: spend the CQS budget instead of guessing a
+    fixed anchor count.
+
+    `pack` stops after `anchors_per_class` anchors, which is arbitrary -- at
+    r_frac 0.05 it stopped at max CQS 0.13 against a threshold of 0.2, so it was
+    leaving a third of its budget unused. This replicates the defender's own
+    bookkeeping (`CQS += (r^2/dbar^2) * sqs^2` for in-region, non-overlapping
+    queries, per predicted class) and keeps adding anchors until the next one
+    would cross `margin * t`.
+
+    Anchors are >= r apart (just past the overlap test) so each is genuine new
+    coverage; using 2r instead leaves an (r, 2r) annulus around every anchor
+    that is neither free nor eligible, which wastes most of the pool. Cheap
+    anchors are preferred implicitly: the scan skips a candidate whose
+    contribution would overshoot the budget but keeps looking, so it drifts
+    toward the region boundary where `sqs` (and therefore the cost) is smallest.
+
+    Returns (order, info) where info records the simulated capacity per class.
+    """
+    g = torch.Generator().manual_seed(seed)
+    pool = in_region.nonzero().reshape(-1)
+    pool = pool[torch.randperm(pool.numel(), generator=g)]
+
+    by_class = {}
+    for i in pool.tolist():
+        by_class.setdefault(int(preds[i]), []).append(i)
+
+    budget = margin * t
+    min_sep = 1.01 * r          # just outside the overlap radius
+    anchors, spent = {}, {}
+    for c, idx in by_class.items():
+        cqs, chosen = 0.0, []
+        for i in idx:
+            contrib = (r * r) / max(float(dbar[i]), 1e-12) ** 2 * float(sqs[i]) ** 2
+            if cqs + contrib > budget:
+                continue                      # too expensive; look for a cheaper one
+            if chosen and (z[chosen] - z[i]).norm(dim=1).min() < min_sep:
+                continue
+            chosen.append(i)
+            cqs += contrib
+        anchors[c], spent[c] = chosen, cqs
+
+    used = set()
+    order = []
+    for c in anchors:
+        for a in anchors[c]:
+            if a in used:
+                continue
+            used.add(a)
+            order.append(a)
+            if len(order) >= n:
+                return order[:n], {"anchors": len(used), "cqs": spent, "truncated": True}
+
+    # fill each anchor's r-circle with same-class neighbours (free)
+    circles = []
+    for c, idx in by_class.items():
+        idx_t = torch.tensor(idx, dtype=torch.long)
+        for a in anchors[c]:
+            d = (z[idx_t] - z[a]).norm(dim=1)
+            members = [int(i) for i in idx_t[d < r].tolist() if int(i) not in used]
+            if members:
+                circles.append(members)
+
+    ptr = [0] * len(circles)
+    while len(order) < n and any(ptr[k] < len(circles[k]) for k in range(len(circles))):
+        for k in range(len(circles)):
+            if ptr[k] < len(circles[k]):
+                i = circles[k][ptr[k]]
+                ptr[k] += 1
+                if i not in used:
+                    used.add(i)
+                    order.append(i)
+                    if len(order) >= n:
+                        break
+
+    n_anchors, n_distinct = sum(len(v) for v in anchors.values()), len(order)
+    if len(order) < n:                      # pad with repeats: always honest, adds nothing
+        base = list(order)
+        while len(order) < n and base:
+            for i in base:
+                order.append(i)
+                if len(order) >= n:
+                    break
+
+    return order[:n], {
+        "anchors": n_anchors,
+        "members": n_distinct - n_anchors,
+        "cqs": spent,
+        "truncated": False,
+    }
+
+
 def order_pack(z, preds, in_region, r, n, anchors_per_class, seed, pad="dup"):
     """
     White-box: place anchors >= 2r apart so each is genuine new coverage, then
@@ -220,7 +314,9 @@ def order_pack(z, preds, in_region, r, n, anchors_per_class, seed, pad="dup"):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--strategy", required=True,
-                        choices=["replay", "cluster", "pack", "repeat"])
+                        choices=["replay", "cluster", "pack", "repeat", "greedy"])
+    parser.add_argument("--margin", type=float, default=0.95,
+                        help="greedy: fraction of t the simulated CQS may reach")
     parser.add_argument("--defense", default="queen", choices=["queen", "none"])
     parser.add_argument("--budget", type=int, default=8000)
     parser.add_argument("--epochs", type=int, default=25)
@@ -250,7 +346,7 @@ def main():
     # The 2-D map is also the planning oracle: `pack` and `repeat` need it to
     # pick in-region images even when the defence itself is switched off (the
     # undefended control must use the same image pool as the defended run).
-    if args.defense == "queen" or args.strategy in ("pack", "repeat"):
+    if args.defense == "queen" or args.strategy in ("pack", "repeat", "greedy"):
         queen = load_queen(
             t=args.t, r=args.r, overlap_honest=(args.overlap_action == "honest"), device=device
         )
@@ -274,8 +370,8 @@ def main():
         z = preds = d = dbar = sqs = in_region = None
         print(f"pool: {n_avail} images (no defence state to inspect)")
 
-    if args.strategy == "pack" and in_region is None:
-        raise SystemExit("--strategy pack needs the defence's 2-D map")
+    if args.strategy in ("pack", "greedy") and in_region is None:
+        raise SystemExit(f"--strategy {args.strategy} needs the defence's 2-D map")
 
     if args.strategy == "replay":
         order = order_replay(n_avail, args.distinct, args.seed)[: args.budget]
@@ -293,6 +389,14 @@ def main():
         # so the stream stays as tightly packed as the budget allows
         order = order_cluster(images, n_avail, args.clusters, args.seed)[: args.budget]
         tag = f"cluster_k{args.clusters}"
+    elif args.strategy == "greedy":
+        order, info = order_greedy(z, preds, dbar, sqs, in_region, r,
+                                   args.budget, args.t, args.seed, margin=args.margin)
+        rfrac = args.r_frac if args.r_frac is not None else 0.0
+        tag = f"greedy_rf{rfrac:g}"
+        print(f"greedy: {info['anchors']} anchors + {info['members']} free members, "
+              f"estimated CQS {max(info['cqs'].values()):.4f} (t={args.t})"
+              f"{' [truncated by budget]' if info['truncated'] else ''}")
     else:
         order = order_pack(z, preds, in_region, r, args.budget, args.anchors,
                            args.seed, pad=args.pad)
@@ -345,6 +449,7 @@ def main():
         "t": args.t,
         "r": r,
         "overlap_action": args.overlap_action,
+        "margin": args.margin,
         "attack_acc": round(acc, 4),
         "agreement": round(agreement, 4),
         "victim_acc": round(victim_acc, 4),

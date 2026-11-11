@@ -41,7 +41,7 @@ from models.resnet import build_model
 
 FIELDS = [
     "tag", "strategy", "budget", "distinct_queried",
-    "honest", "honest_frac", "perturbed", "reversed",
+    "honest", "honest_frac", "perturbed", "reversed", "max_cqs",
     "attack_acc", "agreement", "victim_acc", "fidelity",
 ]
 
@@ -126,6 +126,7 @@ def main():
             "honest_frac": round(honest / n, 4) if n else "",
             "perturbed": counts.get("feature_perturb", 0) if n else "",
             "reversed": counts.get("gradient_reverse", 0) if n else "",
+            "max_cqs": extra.get("max_cqs", ""),
             "attack_acc": round(acc, 4),
             "agreement": round(agreement, 4),
             "victim_acc": round(victim_acc, 4),

@@ -30,7 +30,8 @@ import matplotlib.pyplot as plt
 
 NUMERIC = ["honest_frac", "attack_acc", "distinct_queried", "fidelity", "reversed", "budget"]
 
-COLORS = {"pack": "#c0392b", "cluster": "#e67e22", "replay": "#16a085"}
+COLORS = {"pack": "#c0392b", "cluster": "#e67e22", "replay": "#16a085",
+          "greedy": "#7d3c98", "repeat": "#7f8c8d"}
 
 
 def load(path):
@@ -88,18 +89,55 @@ def main():
         name = str(row.get("strategy") or "?")
         ax.scatter([row["honest_frac"]], [row["attack_acc"]], s=95,
                    color=COLORS.get(name, "#555"), zorder=4, label=name)
+
+    # Rows that pile up at honesty = 1.0 cannot carry labels next to their
+    # markers (several accuracies differ by <0.01). Put their labels in a
+    # right-hand gutter, stacked, with thin leader lines to the marker.
+    edge = sorted([r for r in rows if r["honest_frac"] > 0.9],
+                  key=lambda r: r["attack_acc"], reverse=True)
+    inner = [r for r in rows if r["honest_frac"] <= 0.9]
+    gutter_x = 1.04
+    for k, row in enumerate(edge):
         note = label(row)
         if row["distinct_queried"]:
-            note += f"\n{int(row['distinct_queried'])} distinct"
-        # keep the label inside the axes when the point sits at the right edge
-        offset = (-78, -20) if row["honest_frac"] > 0.85 else (9, -20)
+            note += f"\n{int(row['distinct_queried'])} img"
         ax.annotate(note, (row["honest_frac"], row["attack_acc"]),
-                    textcoords="offset points", xytext=offset, fontsize=7)
+                    xytext=(gutter_x, edge[0]["attack_acc"] - k * 0.055),
+                    textcoords="data", fontsize=7, va="center", ha="left",
+                    arrowprops=dict(arrowstyle="-", lw=0.6, color="#999999",
+                                    shrinkA=1, shrinkB=5))
+
+    # Interior points get labels above the marker, stacked monotonically from
+    # the group's highest accuracy. Using each row's own accuracy as the base
+    # made the gap collapse when two rows differed in accuracy by about the
+    # stagger step (pack_a60_new vs replay_d800 printed on top of each other).
+    inner.sort(key=lambda r: r["honest_frac"])
+    group, groups = [], []
+    for row in inner:
+        if group and row["honest_frac"] - group[-1]["honest_frac"] > 0.15:
+            groups.append(group)
+            group = []
+        group.append(row)
+    if group:
+        groups.append(group)
+    for group in groups:
+        y_lab = max(r["attack_acc"] for r in group) + 0.05
+        for row in sorted(group, key=lambda r: r["attack_acc"], reverse=True):
+            y_lab = max(y_lab, row["attack_acc"] + 0.03)
+            note = label(row)
+            if row["distinct_queried"]:
+                note += f"\n{int(row['distinct_queried'])} img"
+            ax.annotate(note, (row["honest_frac"], row["attack_acc"]),
+                        xytext=(row["honest_frac"] + 0.012, y_lab),
+                        textcoords="data", fontsize=7, va="bottom", ha="left",
+                        arrowprops=dict(arrowstyle="-", lw=0.6, color="#999999",
+                                        shrinkA=1, shrinkB=5))
+            y_lab -= 0.075
 
     ax.set_xlabel("fraction of queries answered honestly (loophole use)")
     ax.set_ylabel("clone accuracy")
     ax.set_title("can the attacker be honest AND accurate?")
-    ax.set_xlim(0, 1.08)
+    ax.set_xlim(0, 1.32)
     ax.set_ylim(0, 0.85)
     ax.grid(alpha=0.3)
 

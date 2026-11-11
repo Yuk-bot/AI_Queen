@@ -14,7 +14,9 @@ Reproduce any command with `$env:QUEEN_PROFILE='cpu'` set first.
 | naive Knockoff attack | 0.7165 undefended → 0.5210 defended | 3 |
 | tuning window | `r_frac` 0.02 disables the defence; 0.10 costs benign users 33 utility points | 4 |
 | protection is per class | 7 of 10 classes flagged; the 3 unflagged still lose 8.3 points | 5 |
-| overlap loophole | a white-box attacker gets **100% honest** answers and 0.5905, beating the naive attacker | 6 |
+| overlap loophole | a white-box attacker gets **100% honest** answers and clone accuracy **0.642** — 90% of undefended — without ever tripping `t` | 6, 7 |
+| `r` cannot fix it | over `r_frac` 0.02→0.10 the honest attacker moves 0.646→0.621; the naive one moves 0.654→0.345 | 7 |
+| at equal coverage the defence is inert | same 4400 distinct: undefended 0.6465 vs QUEEN 0.6420 (0.45 points); the whole effect is the 8000→4400 cap, worth 7 points | 7 |
 | closing the loophole | attacker −10.2 points, benign users +29 FPR points | 2, 6 |
 
 Read section 2 before quoting its "3.9 attack points": that figure was the effect
@@ -528,15 +530,132 @@ constant of the defence.
 - One seed per run; section 3 measured 1–1.5 points of clone noise and 0.6
   points of seed variance on no-reversal settings. The 7.0-point gap in point 1
   is well outside that; the +1.3 in point 2 is not.
-- `r_frac` was fixed at 0.05. A larger `r` increases both free capacity and the
-  CQS gain, so the honest-attack ceiling is not independent of the knob. Not
-  swept here.
+- `r_frac` was fixed at 0.05 here; section 7 sweeps it, and the honest-attack
+  ceiling barely moves.
+- `pack` stops after a fixed number of anchors per class, which caps it
+  arbitrarily at CQS 0.130 against `t = 0.2`. Section 7's `greedy` attacker
+  spends the whole budget instead and reaches 4400 distinct / 0.642 at the same
+  `r`. So the numbers above are a *lower bound* on the loophole, not its
+  ceiling.
 - `pack` needs the mapping network, the class centres *and* `r`. It is a
   ceiling, not a threat model.
 
 ---
 
-## 7. Open questions this exposed
+## 7. Does `r` close the loophole? No.
+
+Section 6 measured the honest attacker at one value of `r`, and with a fixed
+anchor count that turned out to be self-limiting: it stopped at CQS 0.130 against
+a threshold of 0.2. `--strategy greedy` removes that limit by replicating the
+defender's own bookkeeping (`CQS += (r^2/dbar^2)·sqs^2` for in-region,
+non-overlapping queries, per predicted class) and adding anchors until the next
+one would cross `0.95t`. Anchors sit >= `1.01r` apart, so each is genuine new
+coverage; circles are filled with same-class neighbours (free); leftovers are
+exact repeats (free, uninformative).
+
+`r` is worth testing because it pulls in two opposite directions: smaller `r`
+means each new query costs less CQS (harder to cross `t`), but also that each
+anchor's circle covers less area (more anchors needed for the same coverage).
+The sweep:
+
+| r_frac | r | greedy acc | distinct | max CQS | naive acc | benign FPR | benign util |
+|---|---|---|---|---|---|---|---|
+| 0.02 | 0.0274 | 0.646 | 4735 | 0.136 | 0.6535 | 0.393 | 0.857 |
+| **0.05** | **0.0685** | **0.642** | **4400** | **0.190** | **0.5330** | **0.408** | **0.840** |
+| 0.10 | 0.1370 | 0.621 | 3844 | 0.190 | 0.3445 | 0.679 | 0.505 |
+
+Every greedy run: **100% honest, zero reversals**. Undefended reference 0.7165;
+benign columns are from section 4 at the same `r_frac`. Nothing in the sweep
+reverses a single query, so the "attack" column and the "defence" column are
+never in conflict.
+
+![loophole vs r](logs/loophole_r.png)
+
+```powershell
+python attack/clustered.py --strategy greedy --budget 8000 --epochs 25 --r-frac 0.02
+python attack/clustered.py --strategy greedy --budget 8000 --epochs 25 --r-frac 0.05
+python attack/clustered.py --strategy greedy --budget 8000 --epochs 25 --r-frac 0.10
+python evals/plot_loophole_r.py --undefended 0.7165      # -> logs/loophole_r.png
+```
+
+### What it shows
+
+1. **`r` protects only against attackers who do not exploit Cond. D.** Across a
+   5x change in `r`, the honest attacker moves 0.646 → 0.621 (2.5 points). The
+   naive attacker moves 0.6535 → 0.3445 (30.9 points). The knob is doing
+   something real, and the loophole-aware attacker is almost immune to it.
+2. **The setting where the defence looks best is the one where benign users are
+   destroyed.** At `r_frac 0.10` the naive attack is down to 0.3445 — by far the
+   best defence result in this document — while benign users pay FPR 0.679 and
+   keep 0.505 utility. At that setting the honest attacker still gets 0.621, a
+   27.7-point gap over the naive attacker.
+3. **At small `r` the two attackers converge, because the defence is inert for
+   everyone.** `r_frac 0.02` gives naive 0.6535 vs honest 0.646: the honest
+   attacker is marginally *worse*, since it restricts itself to in-region images
+   while the naive attacker also spends its queries on out-of-region ones (whose
+   labels get perturbed but whose images still inform the clone). So the
+   loophole is not uniformly the best attack; it is the best attack exactly where
+   the defence actually bites.
+4. **Capacity is nearly flat too: 4735 → 4400 → 3844.** This follows from the
+   mechanism. Anchors affordable scale as `1/r²` (cost per anchor is `∝ r²`),
+   while free members per anchor scale as `r²` (circle area), so the member term
+   is roughly `r`-independent; only the anchor term falls. The member term is
+   also capped by the pool, which is why the total drifts down gently rather than
+   collapsing.
+5. **This corrects section 6.** `pack`'s 2251 distinct was my anchor cap, not the
+   defence's limit. At the same `r_frac 0.05`, greedy reaches 4400 distinct and
+   0.642 instead of 0.5905. The qualitative conclusion is unchanged and stronger:
+   at the paper's operating point the honest attacker recovers ~90% of
+   undefended accuracy (0.642 / 0.7165) while being answered honestly every time.
+
+### The control that settles it
+
+Accuracy could be lost to the defence in two different ways: the labels could be
+degraded, or the attacker could simply get fewer distinct images. A control
+separates them — the same 4400 distinct images, undefended:
+
+```powershell
+python attack/clustered.py --strategy repeat --defense none --budget 8000 --epochs 25 --distinct 4400
+```
+
+| condition | distinct images | clone accuracy |
+|---|---|---|
+| no defence, 8000 distinct | 8000 | 0.7165 |
+| no defence, 4400 distinct (control) | 4400 | **0.6465** |
+| QUEEN `r_frac 0.05`, 100% honest | 4400 | **0.6420** |
+
+At equal coverage, QUEEN costs the loophole-aware attacker **0.45 points** —
+nothing, well inside the ~1–1.5 points of clone noise. The undefended curve
+prices the 8000 → 4400 cap at **7 points** (0.7165 → 0.6465). So the defence's
+entire effect against this attacker is that cap: it is rationing *how many*
+distinct images the attacker may see, not corrupting *what* those images say.
+Every answer the attacker did receive was clean.
+
+That is the honest reading of the whole experiment. Against an attacker who
+knows the mechanism, QUEEN's protection is bandwidth, not corruption, and
+bandwidth has a price the attacker can pay with a larger auxiliary set.
+
+### The simulation is trustworthy
+
+The attacker's estimated CQS equalled the defender's measured `max_cqs` in every
+run (0.1357 vs 0.1357; 0.1900 vs 0.19; 0.1900 vs 0.19). That is not automatic —
+an attacker model that mishandled per-class overlap would drift below the real
+value and quietly overstate its capacity — so the two independent implementations
+agreeing is the check that the planning step is sound.
+
+### Caveats
+
+- `0.95t` is a safety margin chosen by the attacker. With `--margin 0.99` the
+  capacity would rise slightly; the qualitative result would not.
+- Distinct capacity is capped by this 4752-image in-region pool. A larger
+  auxiliary set raises the ceiling (point 4), so 4400 is a property of the pool,
+  not a constant of QUEEN.
+- Single seed per point; ~1–1.5 points of clone noise. The 27.7-point gap in
+  point 2 and the 30.9-point naive collapse are far outside that.
+
+---
+
+## 8. Open questions this exposed
 
 - **The overlap rule is a real free channel, and its size is set by capacity.**
   Section 6 shows a white-box attacker reaching 0.5905 at 100% honesty while
