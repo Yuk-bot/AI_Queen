@@ -6,6 +6,21 @@ models) unless stated otherwise. The `full` profile (ResNet-18, 200 epochs,
 
 Reproduce any command with `$env:QUEEN_PROFILE='cpu'` set first.
 
+## Headlines
+
+| finding | number | section |
+|---|---|---|
+| cost to benign users | FPR 0.408, utility 0.840, drift 0.303 | 1 |
+| naive Knockoff attack | 0.7165 undefended → 0.5210 defended | 3 |
+| tuning window | `r_frac` 0.02 disables the defence; 0.10 costs benign users 33 utility points | 4 |
+| protection is per class | 7 of 10 classes flagged; the 3 unflagged still lose 8.3 points | 5 |
+| overlap loophole | a white-box attacker gets **100% honest** answers and 0.5905, beating the naive attacker | 6 |
+| closing the loophole | attacker −10.2 points, benign users +29 FPR points | 2, 6 |
+
+Read section 2 before quoting its "3.9 attack points": that figure was the effect
+on the *naive* attacker. Section 6 shows the channel is worth much more to an
+attacker who targets it deliberately.
+
 ---
 
 ## 0. Setup
@@ -141,10 +156,14 @@ Balanced stream, 3000 queries, `t = 0.2`, `r_frac = 0.05`:
 | perturb (strict) | 0.698 | 907 | 2028 | 65 | 0.840 | 0.570 |
 
 Perturbing no-coverage queries costs the benign user **29 points of FPR and
-roughly double the confidence drift, for zero accuracy benefit**. Whether it
-buys any security is an empirical question for the attack experiment — if the
-strict setting does not lower attack accuracy, the paper's choice is justified
-and the "free channel" concern is not exploitable in practice.
+roughly double the confidence drift, for zero accuracy benefit**.
+
+**Answered in section 6.** It buys a great deal: against an attacker who packs
+queries inside `r` on purpose, the strict setting costs that attacker 10.2
+accuracy points and pushes it below the naive baseline. Against the *naive*
+attacker it was worth only 3.9 points, which is why the concern looks minor on
+this page. So the paper's choice is defensible on benign cost, not on security —
+the channel is real, and section 6 is where its size is measured.
 
 ---
 
@@ -340,13 +359,194 @@ queries were still clean.)
 
 ---
 
-## 5. Open questions this exposed
+## 5. Per-class: protection is very uneven
 
-- **The overlap rule is a real but expensive free channel.** Closing it costs 29
-  points of benign FPR for 3.9 attack points. The next experiment should be a
-  *clustering* attacker (deliberately packing queries within `r` in 2-D space)
-  to measure the upper bound on what that channel is worth, rather than relying
-  on whatever clustering CIFAR happens to produce.
+Aggregate numbers hide that QUEEN flagged only 7 of 10 classes. This evaluates
+the saved clones on the same 2000 held-out images (`python evals/per_class.py`,
+no retraining) and crosses it with the per-class reversal counts from the audit
+log.
+
+| class | n | victim | clone (none) | clone (QUEEN) | drop | reversed |
+|---|---|---|---|---|---|---|
+| 0 | 194 | 0.892 | 0.784 | 0.557 | −0.227 | 225 |
+| 1 | 203 | 0.911 | 0.803 | 0.729 | −0.074 | **0** |
+| 2 | 187 | 0.759 | 0.583 | 0.492 | −0.091 | **0** |
+| 3 | 199 | 0.729 | 0.588 | 0.442 | −0.146 | 175 |
+| 4 | 184 | 0.875 | 0.685 | 0.630 | −0.055 | 93 |
+| 5 | 189 | 0.751 | 0.603 | 0.349 | −0.254 | 364 |
+| 6 | 211 | 0.900 | 0.782 | 0.199 | **−0.583** | **603** |
+| 7 | 200 | 0.880 | 0.710 | 0.445 | −0.265 | 406 |
+| 8 | 224 | 0.902 | 0.804 | 0.719 | −0.085 | **0** |
+| 9 | 209 | 0.919 | 0.789 | 0.632 | −0.157 | 216 |
+
+| group | classes | mean accuracy (none → QUEEN) | mean drop | mean fidelity |
+|---|---|---|---|---|
+| never reversed | 1, 2, 8 | 0.730 → 0.647 | **−0.083** | 0.847 → 0.749 |
+| reversed | 0, 3, 4, 5, 6, 7, 9 | 0.706 → 0.465 | **−0.241** | 0.829 → 0.547 |
+
+**Pearson r = 0.93** between reversal count and accuracy loss.
+
+Three things follow.
+
+1. **The defence is a class-wise switch, so protection is bimodal.** Three
+   classes were never touched by gradient reverse and kept 72–80% clone
+   accuracy; the seven that were flagged lost a quarter on average, and class 6
+   collapsed to 0.199. A single "attack accuracy" number is an average over two
+   different regimes.
+2. **The never-reversed classes still lose 8.3 points**, and that is *not*
+   reversal — it is Cond. A feature perturbation, which applies to every class
+   regardless. This is the per-class confirmation of the ≈ 6.2-point
+   perturbation floor measured in section 4. The two independent estimates
+   agree, and 8.3 points of fidelity loss (0.847 → 0.749) is a real but modest
+   defence on its own.
+3. **The surviving clone accuracy is concentrated in the unflagged classes.**
+   That is the attacker's cheapest path: whatever is not covered by 8000 queries
+   is stolen essentially for free. It also means the aggregate 0.521 understates
+   what happens to a class the attacker cares about — pick a class that never
+   crossed and the defence costs you only 8 points.
+
+Note the strict-overlap variant is not uniformly better per class: class 1 goes
+*up* (0.729 → 0.764) while class 8 goes down (0.719 → 0.652). With this sample
+size (~200 images per class, so ±0.03 on each cell) those moves are near noise —
+do not read them as class-specific effects.
+
+---
+
+## 6. The overlap loophole: honest *and* accurate?
+
+Sections 2 and 3 measured the cheap consequence of Cond. D: answering queries
+that add no coverage honestly raises benign FPR by 29 points for 3.9 attack
+points. This section asks the expensive question — whether an attacker can be
+*deliberately* redundant, harvest clean labels, and still steal the model.
+
+All runs use the same victim, the same 8000-query CIFAR-10 test pool, the same
+25-epoch clone recipe and the same 2000-image held-out split as section 3, so
+only the *choice of which images to query* changes. `t = 0.2`,
+`r = 0.05 · mean(dbar) = 0.0685`.
+
+| strategy | honest | distinct | acc | fidelity | reversed | max CQS |
+|---|---|---|---|---|---|---|
+| random queries (section 3) | 0.438 | 8000 | 0.5210 | 0.610 | 2082 | — |
+| `cluster` k=64 | 0.450 | 8000 | 0.5280 | 0.618 | 1957 | 0.330 |
+| `pack` spill (`--pad new`) | 0.605 | 4752 | 0.5255 | 0.615 | 3161 | 0.349 |
+| `replay` 800 images | 0.631 | 800 | 0.4555 | 0.533 | 0 | 0.112 |
+| **`pack` 100% honest** | **1.000** | **2251** | **0.5905** | **0.692** | **0** | **0.130** |
+| `pack` 100% honest, overlap→perturb | 0.070 | 2251 | 0.4890 | 0.573 | 0 | 0.130 |
+| — undefended, 8000 queries | — | 8000 | 0.7165 | 0.839 | — | — |
+| — **undefended, same 2251 images** | — | 2251 | 0.5775 | 0.676 | — | — |
+
+The three strategies:
+
+- `replay` resends a small pool of images. Maximum honesty, minimum information.
+- `cluster` k-means the pool in *pixel* space and queries cluster by cluster,
+  so consecutive images are near-duplicates to a human but not necessarily in
+  2-D. This is the realistic attacker: it needs no knowledge of the defence.
+- `pack` is an explicit white-box upper bound. It uses the defence's own 2-D map
+  to place anchors at least `2r` apart, then fills each anchor's `r`-circle.
+
+```powershell
+# all defaults: --budget 8000 --epochs 25 --r-frac 0.05, ~15 min each
+python attack/clustered.py --strategy pack  --anchors 60 --pad dup
+python attack/clustered.py --strategy pack  --anchors 60 --pad dup --overlap-action perturb
+python attack/clustered.py --strategy pack  --anchors 60 --pad new
+python attack/clustered.py --strategy replay --distinct 800
+python attack/clustered.py --strategy cluster --clusters 64
+python attack/clustered.py --strategy repeat --defense none --distinct 2251
+python evals/collect_loophole.py                       # -> logs/loophole.csv
+python evals/plot_loophole.py --undefended 0.7165 --control-acc 0.5775 `
+    --random-honest 0.4375 --random-acc 0.521          # -> logs/loophole.png
+```
+
+`collect_loophole.py` rebuilds the table from the saved clones, the audit logs
+and each run's `logs/attack_<tag>.json` sidecar, and re-scores every clone on the
+held-out split rather than trusting a printed number. It reproduces section 3's
+baselines exactly (`none` 0.7165, `queen` 0.5210), which is the check that it is
+reading the right artifacts.
+
+![loophole](logs/loophole.png)
+
+### The one implementation detail that decides everything
+
+Coverage is tracked **per predicted class** (`session.recorded[cls]`), so a
+query is only a free overlap if it sits within `r` of an earlier query *the
+victim labelled the same way*. The first version of `pack` filled circles with
+any nearby image; roughly 1000 members were labelled as some other class, so
+they opened genuine new coverage and charged CQS. It produced 3161 reversals and
+answers that were only 60% honest, which looked like the loophole failing.
+
+With the class filter in place the same idea gives **zero reversals and 100%
+honest answers**, and `max CQS` never exceeds 0.130 against a threshold of 0.2.
+The exploit lives or dies on this detail, which is worth knowing because it is
+invisible from the paper's prose: Cond. D is stated per class, so the channel is
+per class too.
+
+That also fixes the honest capacity. `pack` reaches **2251 distinct images**
+(557 anchors plus 1694 free same-class neighbours), then spends the remaining
+5749 queries repeating them. An exact repeat is at distance 0, so it is always
+an overlap, always honest, and adds nothing. The budget is therefore not the
+constraint — the number of distinct images that can be answered honestly is.
+That number scales with how densely the attacker's auxiliary pool covers the
+in-region 2-D area, so 2251 is a property of a 4752-image in-region pool, not a
+constant of the defence.
+
+### Reading the table
+
+1. **The loophole pays.** The 100%-honest attacker scores 0.5905, beating the
+   naive 8000-query attacker's 0.5210 by 7.0 points *while being answered
+   honestly 100% of the time instead of 44%*. It dominates on both axes, which
+   is the worst case for the defence: it is not a trade-off, it is a better
+   attack.
+2. **The defence's remaining value is a cap on distinct coverage, not on label
+   quality.** Comparing `pack` (0.5905) with the undefended run on the *same
+   2251 images* (0.5775) leaves +1.3 points — at the noise floor, and in the
+   attacker's favour. So the labels the attacker received were as useful as
+   clean ones. Every one of the 12.6 points between 0.7165 and 0.5905 comes from
+   the attacker touching 2251 unique images instead of 8000, not from QUEEN
+   corrupting anything.
+3. **Pixel clustering is worthless here.** `cluster` lands on 0.5280 / 45.0%
+   honest, indistinguishable from random querying (0.5210 / 43.8%). Redundancy
+   in input space does not transfer to redundancy in the mapping's 2-D space, so
+   an attacker who cannot see the map gets nothing. Exploiting Cond. D is a
+   **white-box** attack; the mapping network is server-side in any real
+   deployment. The realistic and the worst-case attacker are far apart, and only
+   the second one is alarming.
+4. **Honest is not the same as useful.** `replay` is 63% honest but only 0.4555,
+   because its 800 distinct images carry little information. This is the control
+   that stops the loophole being read as "just send repeats". It is the *packing*
+   of many distinct images into few 2-D neighbourhoods that makes honesty
+   compatible with accuracy.
+5. **Closing the channel does work, and this is its price.** With
+   `--overlap-action perturb`, honesty collapses to 7.0% — exactly the 557
+   anchors, which are the only genuinely new-coverage queries — and accuracy
+   falls to 0.4890: **10.2 points below the 100%-honest attacker and 3.2 points
+   below the naive baseline**. So the strict variant would have stopped this
+   attack. It also costs benign users 29 points of FPR (section 2). That trade
+   is the real design decision the paper does not acknowledge.
+
+### Caveats
+
+- One seed per run; section 3 measured 1–1.5 points of clone noise and 0.6
+  points of seed variance on no-reversal settings. The 7.0-point gap in point 1
+  is well outside that; the +1.3 in point 2 is not.
+- `r_frac` was fixed at 0.05. A larger `r` increases both free capacity and the
+  CQS gain, so the honest-attack ceiling is not independent of the knob. Not
+  swept here.
+- `pack` needs the mapping network, the class centres *and* `r`. It is a
+  ceiling, not a threat model.
+
+---
+
+## 7. Open questions this exposed
+
+- **The overlap rule is a real free channel, and its size is set by capacity.**
+  Section 6 shows a white-box attacker reaching 0.5905 at 100% honesty while
+  never crossing the threshold, because only 557 of its 8000 queries were
+  genuine new coverage. The open question is how that honest capacity scales —
+  with a larger auxiliary pool, and with `r`. If capacity grows faster than
+  accuracy does, the loophole gets *worse* for a well-resourced attacker, and no
+  `t` fixes it because `t` is never reached. The other half of the question is
+  whether a black-box attacker can estimate the 2-D map by probing (the
+  `cluster` result says pixel-space clustering is not enough on its own).
 - **η is not reported by the paper, and our definition is broader than
   Theorem 2's.** We count every honestly answered query for a class, including
   Cond. D overlaps that add no coverage; the theorem's η is about honestly
