@@ -24,8 +24,10 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import sys
+import time
 from collections import Counter
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -89,6 +91,7 @@ def uncertainty_indices(queen, dataset, batch_size=256):
 def summarize(latencies):
     t = torch.tensor(latencies, dtype=torch.float64)
     return {
+        "mean": float(t.mean()),
         "p50": float(t.quantile(0.50)),
         "p95": float(t.quantile(0.95)),
         "p99": float(t.quantile(0.99)),
@@ -96,21 +99,34 @@ def summarize(latencies):
     }
 
 
-def run_stream(queen, dataset, indices, name, t, r, n, log_dir, suffix=""):
+def run_stream(queen, dataset, indices, name, t, r, n, log_dir, suffix="", batch=1):
     session = queen.new_session(f"benign-{name}", t=t, r=r, is_benign=True)
     path = os.path.join(log_dir, f"benign_{name}_t{t:g}_r{r:g}{suffix}.csv")
 
     actions = Counter()
     latencies = []
+    group_ms = []          # per-query wait time when queries arrive in batches
+    group_start = None
     correct = 0
     clean_correct = 0
     drift = 0.0
     first_cross = None
     class_cross = {}
 
+    stream = indices[:n]
+    prefetched = []
     with AuditLogger(path) as logger:
-        for i, idx in enumerate(indices[:n]):
-            img, label = dataset[idx]
+        for i, idx in enumerate(stream):
+            if batch > 1:
+                if i % batch == 0:
+                    # Fetch the whole group before starting the clock. The serial
+                    # path times queen.process() only, so dataset I/O must not
+                    # be inside the batch window either.
+                    prefetched = [dataset[j] for j in stream[i:i + batch]]
+                    group_start = time.perf_counter()
+                img, label = prefetched[i % batch]
+            else:
+                img, label = dataset[idx]
             result = queen.process(img, session, logger=logger)
 
             actions[result["action"]] += 1
@@ -118,6 +134,10 @@ def run_stream(queen, dataset, indices, name, t, r, n, log_dir, suffix=""):
             correct += int(result["out_pred"] == int(label))
             clean_correct += int(result["pred"] == int(label))
             drift += float((result["probs"] - result["clean_probs"]).abs().sum())
+
+            if batch > 1 and (i % batch == batch - 1 or i == len(stream) - 1):
+                done = i % batch + 1
+                group_ms.append((time.perf_counter() - group_start) * 1000.0 / done)
 
             if first_cross is None and float(session.cqs.max()) > t:
                 first_cross = i
@@ -127,11 +147,15 @@ def run_stream(queen, dataset, indices, name, t, r, n, log_dir, suffix=""):
 
     total = sum(actions.values())
     honest = actions["clean"]
+    latency = {k: round(v, 2) for k, v in summarize(latencies).items()}
+    if batch > 1 and group_ms:
+        latency["batch_per_query"] = {k: round(v, 2) for k, v in summarize(group_ms).items()}
     summary = {
         "stream": name,
         "n": total,
         "t": t,
         "r": r,
+        "batch": batch,
         "false_positive_rate": round(1.0 - honest / max(total, 1), 4),
         "honest": honest,
         "feature_perturb": actions["feature_perturb"],
@@ -142,9 +166,11 @@ def run_stream(queen, dataset, indices, name, t, r, n, log_dir, suffix=""):
         "first_crossing": first_cross,
         "classes_crossed": len(class_cross),
         "max_cqs": round(float(session.cqs.max()), 4),
-        "latency": {k: round(v, 2) for k, v in summarize(latencies).items()},
+        "latency": latency,
         "log": path,
     }
+    with open(path.replace(".csv", ".json"), "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, indent=2)
     return summary
 
 
@@ -169,6 +195,13 @@ def main():
         help="response to a query that adds no new coverage (default: honest)",
     )
     parser.add_argument("--seed", type=int, default=CFG.SEED)
+    parser.add_argument("--batch", type=int, default=1,
+                        help="queries are submitted in groups of this size; reports the "
+                             "per-query wait time within a batch (QUEEN is stateful per "
+                             "query, so batching does not change the per-query latency)")
+    parser.add_argument("--tag", default="",
+                        help="extra filename suffix, so a new run does not overwrite an "
+                             "existing artifact with the same t and r")
     args = parser.parse_args()
 
     ensure_dirs()
@@ -203,20 +236,28 @@ def main():
 
         results.append(run_stream(
             queen, dataset, idx, name, args.t, r, args.n, CFG.LOG_DIR,
-            suffix="" if args.overlap_action == "honest" else f"_ov{args.overlap_action}",
+            suffix=("" if args.overlap_action == "honest"
+                    else f"_ov{args.overlap_action}") + args.tag,
+            batch=args.batch,
         ))
         print(f"{name:<9} " + str(results[-1]))
 
     print("\nsummary")
     print(f"{'stream':<9} {'FPR':>6} {'honest':>7} {'perturb':>8} {'reverse':>8} "
-          f"{'util':>6} {'util0':>6} {'drift':>6} {'first':>6} {'p50ms':>7} {'p99ms':>7}")
+          f"{'util':>6} {'util0':>6} {'drift':>6} {'first':>6} "
+          f"{'p50ms':>7} {'p95ms':>7} {'p99ms':>7}")
     for r_ in results:
         print(
             f"{r_['stream']:<9} {r_['false_positive_rate']:>6.3f} {r_['honest']:>7d} "
             f"{r_['feature_perturb']:>8d} {r_['gradient_reverse']:>8d} {r_['utility']:>6.3f} "
             f"{r_['utility_clean']:>6.3f} {r_['mean_l1_drift']:>6.3f} "
-            f"{str(r_['first_crossing']):>6} {r_['latency']['p50']:>7.1f} {r_['latency']['p99']:>7.1f}"
+            f"{str(r_['first_crossing']):>6} {r_['latency']['p50']:>7.1f} "
+            f"{r_['latency']['p95']:>7.1f} {r_['latency']['p99']:>7.1f}"
         )
+        if args.batch > 1 and "batch_per_query" in r_["latency"]:
+            b = r_["latency"]["batch_per_query"]
+            print(f"          batch={args.batch}: per-query wait "
+                  f"p50={b['p50']:.1f} p95={b['p95']:.1f} p99={b['p99']:.1f} ms")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,11 @@ and clone recipe, so the only thing that changes is *which* images get queried:
 
   replay   resend a small pool of images over and over. Maximum honesty, minimum
            information -- the control that shows honest != harmful.
+  naive    the ordinary Knockoff baseline: a random permutation of the pool.
+  pbayes   posterior-based selection: query the images the victim is least sure
+           about first (highest predictive entropy). The "strong recovery"
+           baseline from the extraction literature -- if a defence is only
+           hiding labels, this is the selector that should defeat it.
   cluster  k-means the auxiliary pool in pixel space and query cluster by
            cluster, so consecutive images are near-duplicates in input space.
            Realistic: needs no knowledge of the defence.
@@ -21,6 +26,12 @@ and clone recipe, so the only thing that changes is *which* images get queried:
            with queries. Anchors add coverage, members are free -- and the
            members are *diverse images*, which is exactly the thing that makes
            the channel dangerous.
+
+Identity splitting (`--clients N`): the same budget is spread over N accounts.
+With per-account CQS each shard stays under `t`, so the defence never fires;
+`--global-cqs` makes the defender pool CQS across accounts instead, which is the
+"global aggregation rule" half of that experiment. `--no-data-aggregate` trains
+one clone per shard, so the attacker does not pool what it stole.
 
 Reported per strategy: honest fraction (eta / budget), distinct queries, clone
 accuracy, fidelity, and how many classes got flagged. The interesting plot is
@@ -115,6 +126,48 @@ def order_cluster(images, n, clusters, seed, iters=15):
         idx = idx[dist[idx, c].argsort()]
         order.extend(int(i) for i in idx)
     return order
+
+
+@torch.no_grad()
+def entropy_order(victim, images, device, batch_size=512):
+    """
+    pBayes-style selection: order candidates by the victim's predictive entropy.
+
+    This is the strongest *label-recovery* selector in the extraction
+    literature: it spends budget on the inputs the victim is least certain
+    about, which are the ones that pin down its decision boundary. It needs the
+    victim's soft outputs for the whole pool, which the attacker has anyway --
+    that is what it is stealing.
+
+    The catch for QUEEN is that high-entropy inputs are, almost by definition,
+    the ones farthest from their class centre -- i.e. exactly the queries the
+    defence perturbs. Whether that hurts the clone is the experiment.
+    """
+    ent = []
+    for i in range(0, len(images), batch_size):
+        xb = images[i : i + batch_size].to(device)
+        p = victim.feat_to_softmax(victim.get_feats(xb))
+        ent.append(-(p * p.clamp_min(1e-12).log()).sum(dim=1).cpu())
+    return torch.argsort(torch.cat(ent), descending=True).tolist()
+
+
+def order_naive(n, budget, seed):
+    """Plain Knockoff: a random permutation of the auxiliary pool."""
+    g = torch.Generator().manual_seed(seed)
+    return torch.randperm(n, generator=g).tolist()[:budget]
+
+
+def postprocess(probs, mode):
+    """Optional output bottleneck the defender applies to every answer."""
+    if mode == "label":
+        out = torch.zeros_like(probs)
+        out[probs.argmax()] = 1.0
+        return out
+    if mode == "round1":
+        out = torch.round(probs * 10.0) / 10.0
+        s = out.sum()
+        return out / s if s > 0 else probs
+    return probs
 
 
 def order_greedy(z, preds, dbar, sqs, in_region, r, n, t, seed, margin=0.95):
@@ -314,9 +367,19 @@ def order_pack(z, preds, in_region, r, n, anchors_per_class, seed, pad="dup"):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--strategy", required=True,
-                        choices=["replay", "cluster", "pack", "repeat", "greedy"])
+                        choices=["replay", "naive", "pbayes", "cluster", "pack",
+                                 "repeat", "greedy"])
     parser.add_argument("--margin", type=float, default=0.95,
                         help="greedy: fraction of t the simulated CQS may reach")
+    parser.add_argument("--clients", type=int, default=1,
+                        help="split the budget over N identities, each with its own CQS")
+    parser.add_argument("--global-cqs", action="store_true",
+                        help="pool CQS across the N identities (defender-side aggregation)")
+    parser.add_argument("--no-data-aggregate", action="store_true",
+                        help="train one clone per identity instead of pooling the answers")
+    parser.add_argument("--postprocess", default="none",
+                        choices=["none", "label", "round1"],
+                        help="output bottleneck applied to every answer before the clone sees it")
     parser.add_argument("--defense", default="queen", choices=["queen", "none"])
     parser.add_argument("--budget", type=int, default=8000)
     parser.add_argument("--epochs", type=int, default=25)
@@ -376,6 +439,12 @@ def main():
     if args.strategy == "replay":
         order = order_replay(n_avail, args.distinct, args.seed)[: args.budget]
         tag = f"replay_d{args.distinct}"
+    elif args.strategy == "naive":
+        order = order_naive(n_avail, args.budget, args.seed)
+        tag = f"naive_b{args.budget}"
+    elif args.strategy == "pbayes":
+        order = entropy_order(victim, images, device)[: args.budget]
+        tag = f"pbayes_b{args.budget}"
     elif args.strategy == "repeat":
         # information-matched control: `distinct` images repeated to the budget,
         # drawn from the in-region pool when there is a defence to ask about.
@@ -404,40 +473,101 @@ def main():
 
     if args.overlap_action != "honest":
         tag += f"_ov{args.overlap_action}"
+    if args.postprocess != "none":
+        tag += f"_pp{args.postprocess}"
+    if args.clients > 1:
+        tag += f"_c{args.clients}"
+        if args.global_cqs:
+            tag += "g"
+        if args.no_data_aggregate:
+            tag += "n"
 
     n_distinct = len(set(order))
     print(f"plan: {len(order)} queries, {n_distinct} distinct, "
           f"{len(order) - n_distinct} repeats")
 
-    log_path = os.path.join(CFG.LOG_DIR, f"attack_{tag}.csv")
-    logger = AuditLogger(log_path) if session is not None else None
-    if logger is not None:
-        logger.__enter__()
+    # ---- identities
+    #
+    # A real attacker splits work over accounts. With per-account CQS each shard
+    # starts from zero, so `--clients 4` turns one 8000-query stream that crosses
+    # t into four 2000-query streams that do not. `--global-cqs` is the
+    # defender's countermeasure: pool sensitivity across accounts, which makes
+    # splitting useless. Both halves are measured here.
+    n_shards = max(1, args.clients)
+    if session is not None and (n_shards == 1 or args.global_cqs):
+        sessions = [session]
+        n_shards = args.clients if args.clients > 1 else 1
+    elif session is not None:
+        sessions = [queen.new_session(f"attacker_c{k}", t=args.t, r=r, is_benign=False)
+                    for k in range(n_shards)]
+    else:
+        sessions = []
+
+    loggers = []
+    if sessions:
+        for k in range(len(sessions)):
+            suffix = f"_c{k}" if len(sessions) > 1 else ""
+            loggers.append(AuditLogger(os.path.join(CFG.LOG_DIR, f"attack_{tag}{suffix}.csv")))
+            loggers[k].__enter__()
+
+    def session_for(step):
+        if not sessions:
+            return None
+        return sessions[0] if len(sessions) == 1 else sessions[step % len(sessions)]
 
     # feed the stream
     out_images, out_labels = [], []
+    shard_images = [[] for _ in range(n_shards)]
+    shard_labels = [[] for _ in range(n_shards)]
     for step, i in enumerate(order):
         img = images[i]
-        if session is not None:
-            probs = queen.process(img, session, logger=logger)["probs"].detach().cpu()
+        sess = session_for(step)
+        if sess is not None:
+            probs = queen.process(img, sess, logger=loggers[step % len(loggers)])["probs"]
+            probs = probs.detach().cpu()
         else:
             with torch.no_grad():
                 probs = victim.feat_to_softmax(
                     victim.get_feats(img.unsqueeze(0).to(device))
                 ).reshape(-1).cpu()
+        probs = postprocess(probs, args.postprocess)
         out_images.append(img)
         out_labels.append(probs)
+        k = step % n_shards
+        shard_images[k].append(img)
+        shard_labels[k].append(probs)
         if (step + 1) % 2000 == 0:
             print(f"  queried {step + 1}/{len(order)}")
 
-    if logger is not None:
-        logger.close()
+    for lg in loggers:
+        lg.close()
 
     images_q = torch.stack(out_images)
     labels_q = torch.stack(out_labels)
 
-    clone = train_clone(images_q, labels_q, device, args.epochs)
-    acc, agreement, victim_acc = evaluate(clone, victim, evalset, device)
+    shard_accs, shard_agree = [], []
+    victim_acc = None
+    if args.no_data_aggregate and n_shards > 1:
+        # the attacker does not pool what it stole: score each shard's own clone
+        for k in range(n_shards):
+            if not shard_images[k]:
+                continue
+            ck = train_clone(torch.stack(shard_images[k]), torch.stack(shard_labels[k]),
+                             device, args.epochs)
+            a_k, g_k, v_k = evaluate(ck, victim, evalset, device)
+            # keep each clone so the run can be audited afterwards
+            torch.save(ck.state_dict(),
+                       os.path.join(CFG.CKPT_DIR, f"clone_{tag}_c{k}.pt"))
+            shard_accs.append(a_k)
+            shard_agree.append(g_k)
+            del ck
+        acc = sum(shard_accs) / len(shard_accs)
+        agreement = sum(shard_agree) / len(shard_agree)
+        victim_acc = v_k
+        clone = None
+    else:
+        clone = train_clone(images_q, labels_q, device, args.epochs)
+        acc, agreement, victim_acc = evaluate(clone, victim, evalset, device)
 
     summary = {
         "strategy": args.strategy,
@@ -446,37 +576,64 @@ def main():
         "budget": len(order),
         "distinct_queried": len(set(order)),
         "aux": args.aux,
+        "epochs": args.epochs,
         "t": args.t,
         "r": r,
         "overlap_action": args.overlap_action,
         "margin": args.margin,
+        "clients": args.clients,
+        "global_cqs": bool(args.global_cqs),
+        "data_aggregate": not args.no_data_aggregate,
+        "postprocess": args.postprocess,
+        "seed": args.seed,
         "attack_acc": round(acc, 4),
         "agreement": round(agreement, 4),
         "victim_acc": round(victim_acc, 4),
         "fidelity": round(acc / victim_acc, 4) if victim_acc else None,
     }
-    if session is not None:
+    if args.no_data_aggregate and shard_accs:
+        summary["shard_accs"] = [round(a, 4) for a in shard_accs]
+        summary["shard_agreement"] = [round(g, 4) for g in shard_agree]
+    if sessions:
         summary.update({
-            "honest": int(session.n_honest),
-            "honest_frac": round(session.n_honest / len(order), 4),
-            "perturbed": int(session.n_perturbed),
-            "reversed": int(session.n_reversed),
-            "eta": int(session.n_honest),
-            "max_cqs": round(float(session.cqs.max()), 4),
+            "honest": int(sum(s.n_honest for s in sessions)),
+            "honest_frac": round(sum(s.n_honest for s in sessions) / len(order), 4),
+            "perturbed": int(sum(s.n_perturbed for s in sessions)),
+            "reversed": int(sum(s.n_reversed for s in sessions)),
+            "eta": int(sum(s.n_honest for s in sessions)),
+            "max_cqs": round(max(float(s.cqs.max()) for s in sessions), 4),
+            "client_max_cqs": [round(float(s.cqs.max()), 4) for s in sessions],
+            "client_honest_frac": [round(s.n_honest / max(1, s.n_queries), 4)
+                                   for s in sessions],
         })
     print(json.dumps(summary, indent=2))
 
     out = os.path.join(CFG.CKPT_DIR, f"clone_{tag}.pt")
-    torch.save(clone.state_dict(), out)
-    print(f"clone saved to {out}")
+    if clone is not None:
+        torch.save(clone.state_dict(), out)
+        print(f"clone saved to {out}")
+    else:
+        out = os.path.join(CFG.CKPT_DIR, f"clone_{tag}_c0.pt")
+        print(f"shard clones saved as clone_{tag}_c*.pt")
 
-    # Sidecar so the result can be rebuilt without scraping stdout. evals/
-    # collect_loophole.py prefers this file and falls back to the audit log +
-    # checkpoint when it is absent.
+    # Sidecar so the result can be rebuilt without scraping stdout. The name
+    # carries seed / defence / aux / r because `tag` deliberately does not: a
+    # 3-seed matrix, a defended/undefended pair and a CIFAR-100 run all share a
+    # tag, and writing them to one file silently keeps only the last one.
+    # The legacy `attack_<tag>.json` name is still written for defended
+    # in-distribution runs so evals/collect_loophole.py keeps working.
     summary["tag"] = tag
     summary["clone_path"] = out
-    with open(os.path.join(CFG.LOG_DIR, f"attack_{tag}.json"), "w", encoding="utf-8") as fh:
+    stem = (f"attack_{tag}_s{args.seed}_{args.defense}_{args.aux}"
+            f"_t{round(args.t, 4):g}_r{round(r, 4):g}")
+    if args.overlap_action != "honest":
+        stem += f"_ov{args.overlap_action}"
+    with open(os.path.join(CFG.LOG_DIR, stem + ".json"), "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2)
+    if args.defense == "queen" and args.aux == "cifar10test":
+        with open(os.path.join(CFG.LOG_DIR, f"attack_{tag}.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(summary, fh, indent=2)
 
 
 if __name__ == "__main__":

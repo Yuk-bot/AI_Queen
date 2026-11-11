@@ -38,8 +38,8 @@ from defense.queen import load_queen
 from evals.analyze_audit import analyze
 from evals.benign_streams import balanced_indices, get_dataset, run_stream
 
-R_SWEEP = [0.01, 0.02, 0.05, 0.10]
-T_SWEEP = [0.05, 0.10, 0.20, 0.40]
+R_SWEEP = [0.001, 0.005, 0.01, 0.02, 0.05, 0.10]
+T_SWEEP = [0.10, 0.20, 0.30, 0.40, 0.50]
 FIXED_T = 0.20
 FIXED_R_FRAC = 0.05
 
@@ -93,11 +93,42 @@ def main():
     parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--bench-n", type=int, default=3000, help="benign queries per point")
     parser.add_argument("--out", default=os.path.join(CFG.LOG_DIR, "sweep_tr.csv"))
+    parser.add_argument("--append", action="store_true",
+                        help="keep rows already in --out and only run missing (t, r_frac) points")
     parser.add_argument("--seed", type=int, default=CFG.SEED)
     args = parser.parse_args()
 
     ensure_dirs()
     device = torch.device(CFG.DEVICE)
+
+    existing = []
+    if args.append and os.path.exists(args.out):
+        with open(args.out, newline="", encoding="utf-8") as fh:
+            existing = list(csv.DictReader(fh))
+        # rows read back from CSV are strings; coerce the columns the summary
+        # table formats with float conversions
+        numeric = ["t", "r_frac", "r", "benign_fpr", "benign_utility",
+                   "benign_utility_clean", "benign_drift", "benign_max_cqs",
+                   "benign_p50_ms", "benign_p95_ms", "benign_p99_ms",
+                   "benign_mean_ms", "attack_attack_acc", "attack_agreement",
+                   "attack_victim_acc", "attack_fidelity", "attack_eta",
+                   "attack_perturbed", "attack_reversed", "attack_max_cqs"]
+        for row in existing:
+            for key in numeric:
+                if row.get(key) not in (None, ""):
+                    try:
+                        row[key] = float(row[key])
+                    except (TypeError, ValueError):
+                        pass
+        print(f"append mode: {len(existing)} rows already in {args.out}")
+
+    done = {(round(float(row["t"]), 6), round(float(row["r_frac"]), 6))
+            for row in existing}
+    points = [p for p in grid()
+              if (round(p[0], 6), round(p[1], 6)) not in done]
+    if not points:
+        print("nothing to do; grid already complete")
+        return
 
     from attack.knockoff import get_data, load_victim
 
@@ -108,14 +139,13 @@ def main():
         benign_ds, -(-args.bench_n // CFG.NUM_CLASSES), "interleave", args.seed
     )
 
-    points = grid()
     print(f"victim={CFG.VICTIM_ARCH}  device={device}")
     print(f"attack: budget={args.budget} epochs={args.epochs} aux=cifar10test "
           f"(eval n={len(evalset)})")
     print(f"benign: balanced, n={args.bench_n}")
-    print(f"{len(points)} points\n")
+    print(f"{len(points)} new point(s)\n")
 
-    rows = []
+    rows = list(existing)
     t_start = time.time()
     for i, (t, r_frac) in enumerate(points):
         tag = f"t{t:g}_rf{r_frac:g}"
@@ -145,7 +175,9 @@ def main():
             "benign_max_cqs": b["max_cqs"],
             "benign_first_crossing": b["first_crossing"],
             "benign_p50_ms": b["latency"]["p50"],
+            "benign_p95_ms": b["latency"]["p95"],
             "benign_p99_ms": b["latency"]["p99"],
+            "benign_mean_ms": b["latency"]["mean"],
             **{f"attack_{k}": v for k, v in a.items() if k != "attack_log"},
             "attack_log": a["attack_log"],
         }
@@ -154,8 +186,15 @@ def main():
               f"drift={row['benign_drift']:.3f} | attack={row['attack_attack_acc']:.4f} "
               f"eta={row['attack_eta']} rev={row['attack_reversed']}\n")
 
+    # the append path mixes old rows (without the newer latency columns) with new
+    # ones, so build the field list as a union instead of trusting rows[0]
+    fieldnames = []
+    for row in rows:
+        for key in row:
+            if key not in fieldnames:
+                fieldnames.append(key)
     with open(args.out, "w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
 
@@ -169,7 +208,7 @@ def main():
             f"{row['t']:>5.2f} {row['r_frac']:>7.2f} {row['r']:>8.4f} | "
             f"{row['benign_fpr']:>5.3f} {row['benign_utility']:>5.3f} {row['benign_drift']:>5.3f} | "
             f"{row['attack_attack_acc']:>7.4f} {row['attack_fidelity'] or 0:>6.4f} "
-            f"{row['attack_eta']:>5d} {row['attack_reversed']:>5d} "
+            f"{row['attack_eta']:>5.0f} {row['attack_reversed']:>5.0f} "
             f"{str(cls) if cls is not None else '-':>4}"
         )
     print("=" * 78)
